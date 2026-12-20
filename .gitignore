@@ -1,0 +1,9 @@
+# Build artifacts
+build/
+timeshare
+*.o
+
+# Non-code assignment assets (video, brief, forms, zips, notes)
+others/
+*.zip
+*.mp4
