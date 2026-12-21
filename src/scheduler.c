@@ -115,3 +115,102 @@ static int spawn_workers(Scheduler *s, const ProcessSpec *specs, int verbose) {
     }
     return 0;
 }
+
+static int find_by_pid(const Scheduler *s, pid_t pid) {
+    for (int i = 0; i < s->count; i++) {
+        if (s->pcbs[i].pid == pid) return i;
+    }
+    return -1;
+}
+
+static int dispatch_next(Scheduler *s, int quantum_ms) {
+    s->current = rq_pop(&s->rq);
+    PCB *p = &s->pcbs[s->current];
+    clock_gettime(CLOCK_MONOTONIC, &s->slice_start);
+    s->slice_start_ms = diff_ms(s->sim_start, s->slice_start);
+    if (!p->has_started) { p->started_at = s->slice_start; p->has_started = 1; }
+    p->state = PROC_RUNNING;
+    p->quanta_used++;
+    printf("[%5ld ms] DISPATCH %-4s (PID %d) -> SIGCONT (quantum #%d)\n",
+           s->slice_start_ms, p->name, (int)p->pid, p->quanta_used);
+    fflush(stdout);
+    g_quantum_expired = 0;
+    if (set_timer_ms(quantum_ms) < 0 || kill(p->pid, SIGCONT) < 0) return -1;
+    return 0;
+}
+
+static void reap_children(Scheduler *s) {
+    g_child_event = 0;
+    int status = 0;
+    pid_t pid;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        if (!WIFEXITED(status) && !WIFSIGNALED(status)) continue;
+        int idx = find_by_pid(s, pid);
+        if (idx < 0 || s->pcbs[idx].state == PROC_FINISHED) continue;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long now_ms = diff_ms(s->sim_start, now);
+        s->pcbs[idx].finished_at = now;
+        s->pcbs[idx].state = PROC_FINISHED;
+        s->finished_count++;
+        if (idx == s->current) {
+            set_timer_ms(0);
+            g_quantum_expired = 0;
+            long ran_ms = diff_ms(s->slice_start, now);
+            s->pcbs[idx].cpu_time_ms += ran_ms;
+            printf("[%5ld ms] FINISH   %-4s (PID %d) | exited cleanly after %ld ms slice\n",
+                   now_ms, s->pcbs[idx].name, (int)pid, ran_ms);
+            fflush(stdout);
+            s->current = -1;
+        }
+    }
+}
+
+static void preempt_current(Scheduler *s) {
+    g_quantum_expired = 0;
+    PCB *p = &s->pcbs[s->current];
+    if (kill(p->pid, SIGSTOP) != 0) return;
+    int status = 0;
+    pid_t r = waitpid(p->pid, &status, WUNTRACED);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long now_ms = diff_ms(s->sim_start, now);
+    long ran_ms = diff_ms(s->slice_start, now);
+    p->cpu_time_ms += ran_ms;
+    if (r > 0 && (WIFEXITED(status) || WIFSIGNALED(status))) {
+        p->finished_at = now;
+        p->state = PROC_FINISHED;
+        s->finished_count++;
+        printf("[%5ld ms] FINISH   %-4s (PID %d) | exited at quantum boundary\n",
+               now_ms, p->name, (int)p->pid);
+    } else {
+        p->state = PROC_READY;
+        rq_push(&s->rq, s->current);
+        s->context_switches++;
+        printf("[%5ld ms] PREEMPT  %-4s (PID %d) -> SIGSTOP (ran %ld ms, re-queued)\n",
+               now_ms, p->name, (int)p->pid, ran_ms);
+    }
+    fflush(stdout);
+    s->current = -1;
+}
+
+int run_timesharing_scheduler(const ProcessSpec *specs, int count, const SchedulerConfig *cfg) {
+    if (count <= 0 || count > MAX_PROCESSES) return 1;
+    Scheduler s;
+    memset(&s, 0, sizeof(s));
+    s.count = count;
+    s.current = -1;
+    sigset_t suspend_mask;
+    if (setup_signals(&suspend_mask) < 0) return 1;
+    clock_gettime(CLOCK_MONOTONIC, &s.sim_start);
+    if (spawn_workers(&s, specs, cfg->verbose) < 0) return 1;
+    while (s.finished_count < s.count) {
+        if (s.current < 0 && s.rq.size > 0 && dispatch_next(&s, cfg->quantum_ms) < 0) return 1;
+        while (!g_quantum_expired && !g_child_event) sigsuspend(&suspend_mask);
+        if (g_child_event) reap_children(&s);
+        if (g_quantum_expired && s.current >= 0) preempt_current(&s);
+    }
+    set_timer_ms(0);
+    sigprocmask(SIG_SETMASK, &suspend_mask, NULL);
+    return 0;
+}
