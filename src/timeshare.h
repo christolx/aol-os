@@ -5,6 +5,7 @@
 #include <time.h>
 
 #define MAX_PROCESSES 16
+#define MAX_TRACE_ENTRIES 512
 
 typedef enum {
     PROC_NEW = 0,
@@ -26,6 +27,13 @@ typedef struct {
     int quanta_used;
     long cpu_time_ms;
 } PCB;
+
+typedef struct {
+    int proc_idx;
+    long start_ms;
+    long end_ms;
+    int finished_in_slice;
+} TraceEntry;
 
 typedef struct {
     const char *name;
