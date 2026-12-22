@@ -12,9 +12,11 @@
 /* Async-signal-safe flags set strictly inside signal handlers */
 static volatile sig_atomic_t g_quantum_expired = 0;
 static volatile sig_atomic_t g_child_event = 0;
+static volatile sig_atomic_t g_shutdown_requested = 0;
 
-static void handle_sigalrm(int signo) { (void)signo; g_quantum_expired = 1; }
-static void handle_sigchld(int signo) { (void)signo; g_child_event = 1; }
+static void handle_sigalrm(int signo)  { (void)signo; g_quantum_expired = 1; }
+static void handle_sigchld(int signo)  { (void)signo; g_child_event = 1; }
+static void handle_shutdown(int signo) { (void)signo; g_shutdown_requested = 1; }
 
 /* Circular FIFO ready queue */
 typedef struct {
@@ -69,6 +71,7 @@ static int set_timer_ms(int ms) {
 static int setup_signals(sigset_t *suspend_mask) {
     g_quantum_expired = 0;
     g_child_event = 0;
+    g_shutdown_requested = 0;
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -78,15 +81,21 @@ static int setup_signals(sigset_t *suspend_mask) {
     if (sigaction(SIGALRM, &sa, NULL) < 0) return -1;
     sa.sa_handler = handle_sigchld;
     if (sigaction(SIGCHLD, &sa, NULL) < 0) return -1;
+    sa.sa_handler = handle_shutdown;
+    if (sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGTERM, &sa, NULL) < 0) return -1;
 
     sigset_t block_mask;
     sigemptyset(&block_mask);
     sigaddset(&block_mask, SIGALRM);
     sigaddset(&block_mask, SIGCHLD);
+    sigaddset(&block_mask, SIGINT);
+    sigaddset(&block_mask, SIGTERM);
 
     if (sigprocmask(SIG_BLOCK, &block_mask, suspend_mask) < 0) return -1;
     sigdelset(suspend_mask, SIGALRM);
     sigdelset(suspend_mask, SIGCHLD);
+    sigdelset(suspend_mask, SIGINT);
+    sigdelset(suspend_mask, SIGTERM);
     return 0;
 }
 
@@ -116,6 +125,23 @@ static int spawn_workers(Scheduler *s, const ProcessSpec *specs, int verbose) {
     return 0;
 }
 
+static void cleanup_children(Scheduler *s) {
+    set_timer_ms(0);
+    for (int i = 0; i < s->count; i++) {
+        if (s->pcbs[i].pid > 0 && s->pcbs[i].state != PROC_FINISHED) {
+            kill(s->pcbs[i].pid, SIGCONT);
+            kill(s->pcbs[i].pid, SIGTERM);
+        }
+    }
+    for (int i = 0; i < s->count; i++) {
+        if (s->pcbs[i].pid > 0 && s->pcbs[i].state != PROC_FINISHED) {
+            int status = 0;
+            while (waitpid(s->pcbs[i].pid, &status, 0) < 0 && errno == EINTR) {}
+            s->pcbs[i].state = PROC_FINISHED;
+        }
+    }
+}
+
 static int find_by_pid(const Scheduler *s, pid_t pid) {
     for (int i = 0; i < s->count; i++) {
         if (s->pcbs[i].pid == pid) return i;
@@ -141,6 +167,7 @@ static int dispatch_next(Scheduler *s, int quantum_ms) {
 
 static void reap_children(Scheduler *s) {
     g_child_event = 0;
+    g_shutdown_requested = 0;
     int status = 0;
     pid_t pid;
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
@@ -203,10 +230,19 @@ int run_timesharing_scheduler(const ProcessSpec *specs, int count, const Schedul
     sigset_t suspend_mask;
     if (setup_signals(&suspend_mask) < 0) return 1;
     clock_gettime(CLOCK_MONOTONIC, &s.sim_start);
-    if (spawn_workers(&s, specs, cfg->verbose) < 0) return 1;
-    while (s.finished_count < s.count) {
-        if (s.current < 0 && s.rq.size > 0 && dispatch_next(&s, cfg->quantum_ms) < 0) return 1;
-        while (!g_quantum_expired && !g_child_event) sigsuspend(&suspend_mask);
+    if (spawn_workers(&s, specs, cfg->verbose) < 0) { cleanup_children(&s); return 1; }
+    while (s.finished_count < s.count && !g_shutdown_requested) {
+        if (s.current < 0 && s.rq.size > 0 && dispatch_next(&s, cfg->quantum_ms) < 0) {
+            cleanup_children(&s);
+            return 1;
+        }
+        while (!g_quantum_expired && !g_child_event && !g_shutdown_requested) sigsuspend(&suspend_mask);
+        if (g_shutdown_requested) {
+            printf("\n[%5ld ms] SIGINT/SIGTERM received -> cleaning up child processes...\n",
+                   now_rel_ms(s.sim_start));
+            cleanup_children(&s);
+            return 130;
+        }
         if (g_child_event) reap_children(&s);
         if (g_quantum_expired && s.current >= 0) preempt_current(&s);
     }
