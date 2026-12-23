@@ -2,10 +2,19 @@
 
 Preemptive Round-Robin **time-sharing system simulator** written in C11 using POSIX processes, signals, and interval timers on Linux.
 
-## Author
-- **Name:** Christofle Tjhai
-- **Student ID:** 2802398914
+## Authors (Group 5)
 - **Course:** COMP6697001 – Operating Systems (2026–2027 / Semester 1)
+
+| Name | Student ID | Program |
+|---|---|---|
+| Darris Felicio Hartanto | `2802494490` | Computer Science |
+| Giswa Abiyyu Fawwaz | `2802482004` | Computer Science |
+| Clarissa Djukiatmodjo | `2802425644` | Computer Science |
+| Christofle Tjhai | `2802398914` | Computer Science |
+| Nayla Karimah Jamil | `2802529582` | Computer Science |
+| Hani Huwaida Arista | `2802547862` | Computer Science |
+| Kenrick Yovan | `2802517784` | Computer Science |
+| Al Fatih Miftahul Bilad | `2802483972` | Binus Cross Institutional Malang-Jakarta |
 
 ## Environment
 - **OS:** Arch Linux (`x86_64`)
